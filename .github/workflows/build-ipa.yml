@@ -1,0 +1,92 @@
+# Builds an unsigned IPA of Slide to Unlock on a GitHub-hosted Mac.
+# Put this file at .github/workflows/build-ipa.yml, then Actions > Build IPA > Run workflow.
+name: Build IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  QEMU_COMMIT: b225694505
+  LTM_COMMIT: b735960543fa0abe6e87744affd20169571a71c4
+  IOS_JOBS: "3"
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: brew install meson ninja pkgconf xcodegen libtool jq python@3.12
+
+      - name: Fetch upstream sources
+        run: |
+          set -euo pipefail
+          git clone https://github.com/samhenrigold/qemu-ios upstream/qemu-ios
+          git -C upstream/qemu-ios checkout "$QEMU_COMMIT"
+          git clone https://github.com/samhenrigold/LightTouchMac upstream/LightTouchMac
+          git -C upstream/LightTouchMac checkout "$LTM_COMMIT"
+          # A fresh clone does not contain these meson subprojects, so fetch them before copying
+          (cd upstream/qemu-ios && meson subprojects download dtc keycodemapdb berkeley-softfloat-3 berkeley-testfloat-3)
+          mkdir -p work/ios
+          git -C upstream/qemu-ios worktree add --detach "$PWD/work/ios/qemu-ios" "$QEMU_COMMIT"
+          for d in dtc keycodemapdb berkeley-softfloat-3 berkeley-testfloat-3; do
+            cp -R "upstream/qemu-ios/subprojects/$d" work/ios/qemu-ios/subprojects/
+          done
+
+      - name: Cross-compile dependencies
+        run: |
+          scripts/ios/fetch-sources.sh
+          scripts/ios/build-deps.sh iphoneos
+
+      - name: Build the engine (JIT and interpreter)
+        run: |
+          set -euo pipefail
+          for tcg in jit interp; do
+            TCG=$tcg scripts/ios/build-qemu.sh iphoneos
+            TCG=$tcg scripts/ios/make-dylib.sh iphoneos
+          done
+
+      - name: Build the app
+        run: |
+          set -euo pipefail
+          cd app
+          xcodegen generate
+          xcodebuild -project ClassicTouch.xcodeproj -target ClassicTouch -configuration Release \
+            -sdk iphoneos SYMROOT="$GITHUB_WORKSPACE/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+      - name: Package the IPA
+        run: |
+          set -euo pipefail
+          app="build/Release-iphoneos/ClassicTouch.app"
+          # The embed script only warns if one engine is missing, so check for both
+          for tcg in jit interp; do test -f "$app/Frameworks/libqemu-arm-$tcg.dylib"; done
+          lipo -info "$app/ClassicTouch"
+          mkdir Payload
+          cp -R "$app" Payload/
+          zip -qry SlideToUnlock-unsigned.ipa Payload
+          ls -lh SlideToUnlock-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SlideToUnlock-ipa
+          path: SlideToUnlock-unsigned.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: |
+            work/ios/logs
+            work/ios/build-qemu-*/config.log
+            work/ios/build-qemu-*/meson-logs
+          if-no-files-found: ignore
